@@ -126,6 +126,8 @@ The following numbered steps trace a complete sync cycle from CLI invocation to 
 
 6. **Template Renderer produces Markdown** — The JIRA Client hands normalised issue data to the Template Renderer. Jinja2 templates (default or operator-supplied) render each issue type into a Markdown document that joins the Document Collector's output queue.
 
+4a. **Deletion detection** — After the Document Collector yields its complete set of discovered document paths, the Sync Orchestrator cross-references those paths against all document paths recorded in the state file from the previous run. Any path present in the state file but absent from the current collection is classified as `pending-deletion-review`. These entries are added to the processing queue; they are surfaced in the sync report with their last-known Confluence page URL and a note that manual review is required before deletion. The engine never auto-deletes a Confluence page — deletion must be performed manually by an operator after reviewing the report.
+
 7. **Secret Scanner gates all staged content** — Every document in the queue passes through the Secret Scanner before the Sync Orchestrator processes it. The scanner applies regex patterns for common secret formats and PII indicators. Documents triggering a match are removed from the queue, logged as `security-violation`, and added to the report; the run continues for remaining documents.
 
 8. **Sync Orchestrator opens per-document processing** — The Sync Orchestrator dequeues documents one at a time (in-order for determinism). For each document:
@@ -138,7 +140,9 @@ The following numbered steps trace a complete sync cycle from CLI invocation to 
 
    d. With `--dry-run` active, no writes are performed; the proposed action is logged and added to the plan output.
 
-   e. In normal mode, the **Confluence Client** (via the **Retry Manager**) creates or updates the Confluence page. On success, the **Checksum/State Manager** updates the state file with the new checksum and Confluence page ID.
+   e. In normal mode, the **Confluence Client** (via the **Retry Manager**) creates or updates the Confluence page. On success, the **Checksum/State Manager** records the new checksum and Confluence page ID **in memory** — it does not write to the state file per document.
+
+8a-post. **Atomic state-file flush** — After the document queue is exhausted (and before the Report Generator runs), the Checksum/State Manager writes all accumulated state updates to the state file in a single atomic operation: it serialises the full state to a temporary file in the same directory, then renames the temporary file over the existing state file. An in-progress marker file (`.state.lock`) is created at the start of the run and removed after the atomic rename. If the system detects a `.state.lock` file on startup it assumes the previous run crashed mid-write and falls back to treating all documents as new, logging a WARNING to alert the operator.
 
    f. Per-document exceptions are caught, the document is marked `failed`, and processing continues to the next document.
 
@@ -163,7 +167,11 @@ The following numbered steps trace a complete sync cycle from CLI invocation to 
 
 ### CLI Entry Point (docs-sync CLI)
 
-The CLI Entry Point is the single user-facing surface of the system. Its sole responsibility is to parse command-line arguments (using Python's `argparse` or `click`), resolve the final configuration by delegating to the Config Loader, initialise the Logger, invoke the Sync Orchestrator, and translate the run outcome into an appropriate POSIX exit code. It accepts flags including `--config`, `--dry-run`, `--force`, `--log-level`, `--space`, and `--skip-secret-scan`. The CLI must never contain business logic; it is a thin dispatcher. Key interfaces: receives `sys.argv`; calls `ConfigLoader.resolve()`; calls `SyncOrchestrator.run()`; reads the returned `RunResult` to set the exit code.
+The CLI Entry Point is the single user-facing surface of the system. Its responsibilities are: parse command-line arguments (using Python's `argparse` or `click`), resolve the final configuration by delegating to the Config Loader, initialise the Logger, invoke the Sync Orchestrator, and translate the run outcome into an appropriate POSIX exit code. It accepts flags including `--config`, `--dry-run`, `--force`, `--log-level`, `--space`, and `--skip-secret-scan`. The CLI must never contain business logic; it is a thin dispatcher.
+
+**Top-level exception boundary:** The CLI Entry Point wraps the entire `SyncOrchestrator.run()` call in an explicit `try/except Exception` block. If `SyncOrchestrator.run()` raises an unhandled exception (i.e., returns no `RunResult`), the handler logs the full stack trace via the structured Logger at ERROR level, then calls `sys.exit(2)`. This ensures that engine-level failures produce structured log output (not unformatted Python tracebacks to stderr) and the correct exit code `2` as required by REQ-019 AC4. The `try/except` block is documented as a named responsibility of the CLI Entry Point separate from the normal `RunResult`-based exit-code logic.
+
+Key interfaces: receives `sys.argv`; calls `ConfigLoader.resolve()`; wraps `SyncOrchestrator.run()` in top-level exception handler; reads the returned `RunResult` to set exit code `0` (full success) or `1` (partial failure / conflicts); calls `sys.exit(2)` on unhandled exceptions.
 
 ### Config Loader
 
@@ -183,7 +191,7 @@ The Confluence Client is responsible for all read and write operations against t
 
 ### Checksum / State Manager
 
-The Checksum/State Manager is responsible for persisting and querying the sync state between runs. For each document it computes a SHA-256 hash of the staged content and a separate SHA-256 hash of the post-sync Confluence content. These hashes are stored in a JSON state file in the configured output directory. On each run it compares freshly computed hashes against stored values to determine whether a document is `unchanged`, `pending-update`, or `new`. In dry-run mode the state file is read but never written. Key interfaces: exposes `compute_hash(content) -> str`; `get_stored(path) -> StateEntry | None`; `update(path, source_hash, confluence_hash, page_id)`; reads and writes a local JSON file.
+The Checksum/State Manager is responsible for persisting and querying the sync state between runs. For each document it computes a SHA-256 hash of the staged content and a separate SHA-256 hash of the post-sync Confluence content. These hashes are accumulated in memory during the run and written to the JSON state file in a single atomic operation at the end — the manager serialises the complete state to a temporary file, then performs an atomic rename over the existing state file. An `.state.lock` marker file is created at run start and removed after the successful rename. On startup, if a `.state.lock` file is detected, the manager assumes the previous run crashed mid-write, logs a WARNING, and treats all documents as new for the current run. In dry-run mode the state file is read but never written and no lock file is created. Key interfaces: exposes `compute_hash(content) -> str`; `get_stored(path) -> StateEntry | None`; `stage_update(path, source_hash, confluence_hash, page_id)` (in-memory only); `flush()` (atomic file write at run end); reads and writes a local JSON file.
 
 ### Conflict Detector
 
@@ -195,11 +203,13 @@ The Template Renderer is responsible for converting normalised `JiraIssue` objec
 
 ### Secret Scanner
 
-The Secret Scanner is responsible for preventing secrets and PII from being published to Confluence. Before any document enters the Sync Orchestrator's write queue, the scanner applies a library of regex patterns covering common secret formats (API keys, tokens, private keys, AWS credentials) and PII indicators (email addresses, bearer-token patterns). Documents matching any pattern are blocked from the queue, logged at WARNING level, and recorded as `security-violation` in the run report. The scanner is bypassed only when `--skip-secret-scan` is explicitly passed, in which case a prominent WARNING is logged and the override is recorded in the report. Key interfaces: accepts a `Document`; returns `ScanResult` with `allowed: bool` and a list of matched pattern descriptions.
+The Secret Scanner is responsible for preventing secrets and PII from being published to Confluence. Before any document enters the Sync Orchestrator's write queue, the scanner applies a library of regex patterns covering common secret formats (API keys, tokens, private keys, AWS credentials) and PII indicators (email addresses, bearer-token patterns). Documents matching any pattern are blocked from the queue, logged at WARNING level, and recorded as `security-violation` in the run report.
+
+The `--skip-secret-scan` CLI flag is available for authorised emergency overrides but requires an independent environment variable confirmation to activate: the environment variable `ALLOW_SKIP_SECRET_SCAN` must be set to the exact value `true` at the time of invocation. If `--skip-secret-scan` is passed without this environment variable, the engine logs an ERROR and exits with code `1` rather than silently proceeding. This two-factor activation prevents a workflow file modification alone from disabling the scanner. When both conditions are met, a CRITICAL-level WARNING is logged and the override is recorded prominently in the sync report. Key interfaces: accepts a `Document` and `Config`; checks `ALLOW_SKIP_SECRET_SCAN` env var; returns `ScanResult` with `allowed: bool` and a list of matched pattern descriptions.
 
 ### Sync Orchestrator (core engine)
 
-The Sync Orchestrator is the central coordinator of the sync pipeline. It maintains the document processing queue, enforces the dry-run guard (preventing all writes when `--dry-run` is active), and iterates over each document in isolation so that a single document's failure cannot abort the run. For each document it calls the Checksum/State Manager, Conflict Detector, Confluence Client, and Retry Manager in the correct sequence. It emits structured events (document status, errors, conflicts) to the Logger and Report Generator throughout the run. At run completion it assembles a `RunResult` summarising all outcomes. Key interfaces: accepts `Config`, `DocumentQueue`, and all component instances; returns `RunResult`; emits events to `Logger` and `ReportGenerator`.
+The Sync Orchestrator is the central coordinator of the sync pipeline. It maintains the document processing queue, enforces the dry-run guard (preventing all writes when `--dry-run` is active), and iterates over each document in isolation so that a single document's failure cannot abort the run. After the Document Collector completes, the Sync Orchestrator performs deletion detection: it cross-references collected document paths against all paths in the state file and adds any path present in state but absent from the collection to the queue with status `pending-deletion-review`. These documents are reported with their last-known Confluence page URL; no automatic deletion is performed. For each document the Sync Orchestrator calls the Checksum/State Manager, Conflict Detector, Confluence Client, and Retry Manager in the correct sequence. It emits structured events (document status, errors, conflicts) to the Logger and Report Generator throughout the run. At run completion it triggers the Checksum/State Manager's atomic `flush()` and assembles a `RunResult` summarising all outcomes. Key interfaces: accepts `Config`, `DocumentQueue`, and all component instances; returns `RunResult`; emits events to `Logger` and `ReportGenerator`.
 
 ### Report Generator (Markdown + JSON)
 
@@ -251,7 +261,7 @@ The Retry Manager is responsible for wrapping all external API calls (JIRA and C
 
 - **Credential handling:** All API tokens and secrets are loaded exclusively from environment variables or from `.env/jira.env` via `python-dotenv`. They are stored in memory only for the duration of the run and are never written to disk, log files, or sync reports. The Config Loader performs an explicit check at startup and exits with code `1` naming any missing variable before any I/O begins.
 
-- **Secret scanning:** Every document staged for Confluence upload passes through the Secret Scanner before any write is attempted. The scanner applies regex patterns for API keys, bearer tokens, private key headers, AWS access key IDs, and other common secret formats. Matching documents are blocked unconditionally (unless `--skip-secret-scan` is passed by an authorised operator) and recorded as `security-violation` in the sync report.
+- **Secret scanning:** Every document staged for Confluence upload passes through the Secret Scanner before any write is attempted. The scanner applies regex patterns for API keys, bearer tokens, private key headers, AWS access key IDs, and other common secret formats. Matching documents are blocked unconditionally and recorded as `security-violation` in the sync report. The `--skip-secret-scan` flag requires independent confirmation via the `ALLOW_SKIP_SECRET_SCAN=true` environment variable; passing the flag alone without the env var causes an immediate exit with code `1`. This two-factor gate prevents a workflow YAML change alone from disabling the scanner.
 
 - **PII in reports:** Sync reports (Markdown and JSON) must not contain credential values, API tokens, or raw PII. JIRA Assignee names may appear in rendered Confluence pages only in designated metadata table cells when the operator has explicitly configured that field for inclusion. The Secret Scanner also checks rendered output for PII patterns before Confluence upload.
 
@@ -286,7 +296,7 @@ Three workflow files reside in `.github/workflows/`:
 | Workflow file | Trigger | Purpose |
 |---|---|---|
 | `sync-on-push.yml` | `push` to `main` | Full sync run; uploads sync report as artefact |
-| `sync-on-pr.yml` | `pull_request` targeting `main` | Dry-run only; posts report summary as PR check artefact |
+| `sync-on-pr.yml` | `pull_request` targeting `main` | Dry-run only; posts report summary as inline PR comment via `actions/github-script`; also uploads full report as artefact |
 | `sync-scheduled.yml` | `schedule: cron('0 2 * * *')` (configurable) | Daily scheduled sync; captures failures in workflow log |
 
 All workflows share the same job structure:
@@ -310,9 +320,26 @@ steps:
     with:
       name: sync-report
       path: reports/
+  # sync-on-pr.yml only: post dry-run summary as a PR comment
+  - uses: actions/github-script@v7
+    if: github.event_name == 'pull_request'
+    with:
+      script: |
+        const fs = require('fs');
+        const report = JSON.parse(fs.readFileSync('reports/report_latest.json', 'utf8'));
+        const summary = report.summary;
+        const body = `## docs-sync dry-run report\n\n` +
+          `| Status | Count |\n|---|---|\n` +
+          Object.entries(summary).map(([k,v]) => `| ${k} | ${v} |`).join('\n');
+        github.rest.issues.createComment({
+          issue_number: context.issue.number,
+          owner: context.repo.owner,
+          repo: context.repo.repo,
+          body
+        });
 ```
 
-Secrets are injected only into the `env:` block of the `docs-sync run` step; they are not exported globally to prevent accidental leakage.
+The PR comment step uses `GITHUB_TOKEN` (automatically available in all Actions workflows via `github.token`) — no additional secret is required. Secrets are injected only into the `env:` block of the `docs-sync run` step; they are not exported globally to prevent accidental leakage.
 
 ### Optional Container Support
 
