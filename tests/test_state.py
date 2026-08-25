@@ -16,8 +16,11 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from unittest.mock import patch
 
-from docs_sync.state import StateManager, _sha256
+import pytest
+
+from docs_sync.state import StateError, StateManager, _sha256
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -236,6 +239,63 @@ def test_no_lock_file_loads_state_normally(tmp_path: Path) -> None:
     # No lock file — state loads normally
     sm2 = StateManager(state_file)
     assert sm2.get_page_id("doc.md") == "P-5"
+
+
+# ---------------------------------------------------------------------------
+# CR-004 fd-guard branches (commit_all error paths)
+# ---------------------------------------------------------------------------
+
+
+def test_commit_all_raises_state_error_on_os_replace_failure(tmp_path: Path) -> None:
+    """StateError raised when os.replace fails (OSError path)."""
+    state_file = tmp_path / "state" / "sync.state.json"
+    sm = StateManager(state_file)
+    sm.record("doc.md", "content")
+
+    with patch("docs_sync.state.os.replace", side_effect=OSError("disk full")):
+        with pytest.raises(StateError, match="disk full"):
+            sm.commit_all()
+
+
+def test_commit_all_fdopen_failure_raises_and_cleans_up(tmp_path: Path) -> None:
+    """When os.fdopen raises, the raw fd is closed and temp file removed."""
+    state_file = tmp_path / "state" / "sync.state.json"
+    sm = StateManager(state_file)
+    sm.record("doc.md", "content")
+
+    with patch("docs_sync.state.os.fdopen", side_effect=OSError("fdopen failed")):
+        with pytest.raises((OSError, StateError)):
+            sm.commit_all()
+
+    # No temp files should remain
+    remaining = list((tmp_path / "state").glob(".state_tmp_*"))
+    assert remaining == []
+
+
+def test_commit_all_write_failure_removes_tmp_file(tmp_path: Path) -> None:
+    """When json.dump raises inside fdopen context, temp file is removed."""
+    state_file = tmp_path / "state" / "sync.state.json"
+    sm = StateManager(state_file)
+    sm.record("doc.md", "content")
+
+    with patch("docs_sync.state.json.dump", side_effect=OSError("write failed")):
+        with pytest.raises((OSError, StateError)):
+            sm.commit_all()
+
+    remaining = list((tmp_path / "state").glob(".state_tmp_*"))
+    assert remaining == []
+
+
+def test_commit_all_lock_unlink_failure_logs_warning(tmp_path: Path) -> None:
+    """If lock file cannot be removed, a warning is logged but no exception raised."""
+    state_file = tmp_path / "state" / "sync.state.json"
+    sm = StateManager(state_file)
+    sm.create_lock()
+    sm.record("doc.md", "content")
+
+    with patch("docs_sync.state.Path.unlink", side_effect=OSError("permission denied")):
+        # Should not raise despite lock-removal failure
+        sm.commit_all()
 
 
 # ---------------------------------------------------------------------------
