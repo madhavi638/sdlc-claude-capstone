@@ -101,3 +101,23 @@
 - **Status:** COMPLETE
 
 ---
+
+## Phase 6 — Code Review
+
+- **Agent Invoked:** code-review-agent
+- **Artifacts Produced:** `reports/code-review.md` (14 findings across 7 evaluation areas)
+- **Findings Summary:**
+  - Critical: 2 (1 Fixed: CR-002, 1 Waived: CR-001)
+  - Major: 6 (3 Fixed: CR-004, CR-005, CR-006; 3 Waived: CR-003, CR-007, CR-008)
+  - Minor: 6 (all informational, no fixes in this cycle)
+- **Fixes Applied:**
+  - CR-002: `confluence_client.py` — `_translate_error` now `NoReturn`, accepts explicit `exc`
+  - CR-004: `state.py` — fd leak guard in `commit_all()`
+  - CR-005: `collector.py` — `_is_excluded` per-component matching for `**` patterns
+  - CR-006: `reporter.py` — `_git_branch` sanitization, `encoding="utf-8"`, debug log
+- **Post-fix test run:** 255 passed, 0 failed | Ruff: 0 errors
+- **Human Decision:** APPROVED
+- **Timestamp:** 2026-08-25
+- **Status:** COMPLETE
+
+---

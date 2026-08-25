@@ -142,11 +142,27 @@ class StateManager:
             fd, tmp_path = tempfile.mkstemp(
                 dir=self._path.parent, prefix=".state_tmp_", suffix=".json"
             )
+            # CR-004 fix: guard raw fd so it is closed on os.fdopen failure.
             try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh = os.fdopen(fd, "w", encoding="utf-8")
+            except Exception:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
+            try:
+                with fh:
                     json.dump(payload, fh, indent=2)
             except Exception:
-                os.unlink(tmp_path)
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
                 raise
             os.replace(tmp_path, self._path)
         except OSError as exc:

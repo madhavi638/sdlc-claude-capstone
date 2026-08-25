@@ -91,21 +91,29 @@ class DocumentCollector:
         return paths
 
     def _is_excluded(self, rel_str: str, patterns: list[str]) -> bool:
-        """Return True if *rel_str* matches any exclusion pattern."""
+        """Return True if *rel_str* matches any exclusion pattern.
+
+        CR-005 fix: added per-component matching so patterns like
+        ``**/__pycache__/**`` and ``node_modules/**`` correctly exclude deeply
+        nested paths that fnmatch cannot handle with ``**`` semantics.
+        """
+        parts = rel_str.split("/")
         for pattern in patterns:
-            # Support both prefix-match and fnmatch glob patterns
+            # 1. Direct fnmatch on full relative path (handles simple globs)
             if fnmatch.fnmatch(rel_str, pattern):
                 return True
-            # Match path components individually for patterns like ".env/**"
+            # 2. Prefix match for "dir/**" patterns
             if pattern.endswith("/**"):
                 prefix = pattern[:-3]
                 if rel_str == prefix or rel_str.startswith(prefix + "/"):
                     return True
-            # Match if any parent directory component equals the pattern segment
-            parts = rel_str.split("/")
-            for part in parts[:-1]:  # directory components only
-                if fnmatch.fnmatch(part, pattern.rstrip("/**")):
-                    pass  # not a blanket match — let explicit patterns handle it
+            # 3. Per-component match: extract bare name from "**/<name>/**" and
+            #    "**/.<name>" style patterns so any path component can match.
+            bare = pattern.lstrip("*").strip("/").rstrip("/**").strip("/")
+            if bare:
+                for part in parts:
+                    if fnmatch.fnmatch(part, bare):
+                        return True
         return False
 
     def _process_file(self, file_path: Path, rel_str: str) -> Document | None:

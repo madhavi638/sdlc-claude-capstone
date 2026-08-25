@@ -10,7 +10,7 @@ REQ-019: Dry-run mode — log intent but make no API writes.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NoReturn
 
 import httpx
 
@@ -264,7 +264,7 @@ class ConfluenceClient:
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
             self._translate_error(exc, path)
-        return response.json()  # type: ignore[return-value]
+        return response.json()
 
     def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -272,7 +272,7 @@ class ConfluenceClient:
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
             self._translate_error(exc, path)
-        return response.json()  # type: ignore[return-value]
+        return response.json()
 
     def _put(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -280,11 +280,15 @@ class ConfluenceClient:
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
             self._translate_error(exc, path)
-        return response.json()  # type: ignore[return-value]
+        return response.json()
 
     @staticmethod
-    def _translate_error(exc: httpx.HTTPStatusError, path: str) -> None:
-        """Translate HTTP status errors to typed exceptions."""
+    def _translate_error(exc: httpx.HTTPStatusError, path: str) -> NoReturn:
+        """Translate HTTP status errors to typed exceptions and always raises.
+
+        CR-002 fix: annotated NoReturn; accepts exc explicitly so it is safe to
+        call from any context, not just from within an active except block.
+        """
         status = exc.response.status_code
         if status == 401:
             raise ConfluenceAuthError(
@@ -299,7 +303,7 @@ class ConfluenceClient:
             raise ConfluenceConflictError(
                 f"Confluence conflict (409) for {path!r}: version mismatch or duplicate title."
             ) from exc
-        raise  # re-raise for RetryManager to handle 5xx
+        raise exc  # re-raise original for RetryManager to handle 5xx
 
     @staticmethod
     def _map_page(raw: dict[str, Any]) -> ConfluencePage:
