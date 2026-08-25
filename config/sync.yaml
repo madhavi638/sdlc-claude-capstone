@@ -1,0 +1,44 @@
+# docs-sync configuration — edit for your environment
+# All credentials must be supplied via environment variables, never here.
+
+repo_root: "."
+
+exclude_patterns:
+  - ".env/**"
+  - ".env/jira.env"
+  - "node_modules/**"
+  - ".venv/**"
+  - "venv/**"
+  - "env/**"
+  - "**/__pycache__/**"
+  - "**/*.pyc"
+  - "dist/**"
+  - "build/**"
+  - ".git/**"
+
+jira:
+  project_key: ""          # set via JIRA_PROJECT_KEY env var
+  issue_types:
+    - Epic
+    - Story
+    - Task
+
+confluence:
+  default_space_key: ""    # set via CONFLUENCE_SPACE_KEY env var
+  default_parent_page_id: ""
+
+templates_dir: ""           # leave empty to use bundled defaults
+
+state_file: "state/docs_sync_state.json"
+reports_dir: "reports"
+
+log_level: "INFO"
+log_file: "reports/docs_sync.log"
+log_max_bytes: 10485760     # 10 MB
+log_backup_count: 5
+
+retry:
+  max_attempts: 3
+  max_wait_seconds: 60
+
+max_concurrency: 1          # v1: serial processing

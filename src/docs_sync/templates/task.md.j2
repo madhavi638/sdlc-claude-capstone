@@ -1,0 +1,20 @@
+# [{{ issue.key }}] {{ issue.summary }}
+
+**Type:** {{ issue.issue_type }}
+**Status:** {{ issue.status }}
+**Priority:** {{ issue.priority }}
+**Assignee:** {{ issue.assignee | default("Unassigned") }}
+
+{% if issue.labels %}
+**Labels:** {{ issue.labels | join(", ") }}
+{% endif %}
+
+## Description
+
+{{ issue.description | default("_No description provided._") }}
+
+{% if issue.acceptance_criteria %}
+## Acceptance Criteria
+
+{{ issue.acceptance_criteria }}
+{% endif %}
